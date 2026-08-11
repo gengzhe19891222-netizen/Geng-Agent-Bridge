@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -11,6 +13,7 @@ import { serializeError } from "./core/errors.js";
 import { RegisteredWorkspaceTaskService } from "./tasks/registered-workspace-task-service.js";
 import { ControlledPatchService } from "./tasks/controlled-patch-service.js";
 import { RegisteredWorkspaceRegistry } from "./workspaces/registered-workspace-registry.js";
+import { SqliteStateStore } from "./state/state-store.js";
 
 const WorkspaceConfigSchema = z.array(z.object({
   id: z.string().min(1),
@@ -32,17 +35,21 @@ function unknownTask() {
 }
 
 async function main(): Promise<void> {
-  if (process.argv.length !== 3) {
-    throw new Error("Usage: node dist/src/mcp-stdio.js /absolute/path/to/workspaces.json");
-  }
-
-  const configPath = process.argv[2];
+  const args = process.argv.slice(2);
+  if (args.length !== 1 && !(args.length === 3 && args[1] === "--state-db"))
+    throw new Error("Usage: node dist/src/mcp-stdio.js /absolute/path/to/workspaces.json [--state-db /absolute/path/to/state.sqlite3]");
+  const configPath = args[0];
   if (configPath === undefined) throw new Error("Workspace configuration path is required.");
+  const explicitDbPath = args[2];
+  if (explicitDbPath !== undefined && !isAbsolute(explicitDbPath)) throw new Error("State database path must be absolute.");
+  const dbPath = explicitDbPath ?? join(homedir(), ".geng-engineering-bridge", "state.sqlite3");
+  const stateStore = new SqliteStateStore(dbPath);
+  process.once("exit", () => stateStore.close());
   const entries = WorkspaceConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
   const registry = new RegisteredWorkspaceRegistry(entries);
   const service = new RegisteredWorkspaceTaskService(
     registry,
-    (workspaceRoot) => new CodexExecutor(workspaceRoot)
+    (workspaceRoot) => new CodexExecutor(workspaceRoot), stateStore
   );
   const controlledPatches = new ControlledPatchService(registry, service);
   const server = new McpServer({ name: "engineering-bridge", version: "1.0.0-rc.1" });

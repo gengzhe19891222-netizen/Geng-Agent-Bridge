@@ -6,10 +6,10 @@ This document separates enforced behavior from operating assumptions for the Eng
 
 - MCP callers select only workspace IDs loaded from trusted startup configuration.
 - `run_task`, continued turns, steering, and controlled-patch generation use Codex read-only execution. Codex app-server is started without a shell through `codex app-server --stdio`, with approval `never` and network access disabled.
-- Supervisor actions are state checked: `continue` and `accept` require `waiting_for_supervisor_review`; `steer` and `interrupt` require `running`; instructions for `continue` and `steer` must be non-empty. Interrupt completion ends the task as `failed`.
+- Supervisor actions are state checked: recovered `continue` also requires the workspace ID to still map to the persisted canonical real root; `continue` and `accept` require `waiting_for_supervisor_review`; `steer` and `interrupt` require `running`; instructions for `continue` and `steer` must be non-empty. Interrupt completion ends the task as `failed`.
 - Write access defaults to disabled and must be enabled per workspace for controlled patches.
 - Controlled patch generation requires a clean Git top-level and records HEAD. Files are not modified during generation.
-- Application requires exact, case-sensitive `APPLY`, a completed one-use proposal, and rechecks the canonical Git root, HEAD, and clean tracked worktree/index before validating the patch.
+- Application requires exact, case-sensitive `APPLY`, a completed one-use proposal, and rechecks that a recovered proposal still maps to the same currently registered write-enabled root, then rechecks the canonical Git root, HEAD, and clean tracked worktree/index before validating the patch.
 - Patch validation accepts modifications to existing tracked regular files and exact 100644 ordinary text-file additions whose target is absent from base HEAD, the index, and the worktree.
 - Deletions, rename/copy, binary patches, mode changes, executable additions, symlinks, submodules, unsafe paths, duplicate paths, and malformed or inconsistent headers are rejected.
 - Bridge invokes only fixed `git apply --check` and `git apply` operations for application. It never automatically tests, stages, commits, or pushes.
@@ -25,12 +25,12 @@ The human reviewer must inspect every path and hunk in a proposal before supplyi
 
 Codex's read-only sandbox is the write boundary during tasks and proposal generation. It is not an OS-level read jail: Codex running as the same user may read other files allowed by the operating system.
 
-Task results can include `review_output` and bounded command/file-change `evidence`. These records, app-server thread IDs, task states, and controlled-patch proposals are process-local and disappear on restart. They are review and diagnostic material, not a durable audit log or an additional write authorization mechanism.
+Task results can include `review_output` and bounded command/file-change `evidence`. This fork persists these records, thread IDs, task states, and proposals in local SQLite. Runtime executors/process handles are never persisted. Persistence is recovery material, not additional write authorization; protect the DB with normal local OS permissions. A file-backed state DB is leased to one live Bridge process at a time; stale leases from dead PIDs are reclaimed at startup.
 
 The patch-generation prompt constrains expected output but is not relied upon by itself; code validates the returned patch before application.
 
 ## Not provided
 
-Bridge has no caller authentication, HTTP or remote service, UI, persistent database, persistent tasks, persistent proposals, persistent logs, automatic timeout, automatic acceptance, or restart recovery. It does not implement alpha.4 project binding. Do not expose the STDIO process through an untrusted wrapper. Do not place credentials or sensitive material in prompts, configuration, or public reports.
+Bridge has no caller authentication, HTTP or remote service, UI, remote transport, automatic timeout, or automatic acceptance. It does not connect to remote ChatGPT. Local SQLite persistence adds no registered-workspace write capability. It does not implement alpha.4 project binding. Do not expose the STDIO process through an untrusted wrapper. Task instructions, review output, evidence, and patch proposals may be persisted locally, so do not put credentials or unnecessary secrets in prompts and protect the state database as local user data.
 
 See [SECURITY.md](../SECURITY.md) for the operator-facing security policy and [threat-model.md](threat-model.md) for the compact threat summary.

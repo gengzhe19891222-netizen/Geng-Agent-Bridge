@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { CoreError } from "../../../src/core/errors.js";
+import type { Id } from "../../../src/core/ids.js";
 import type { Executor, ExecutorResult } from "../../../src/executors/executor.js";
 import { ControlledPatchService } from "../../../src/tasks/controlled-patch-service.js";
 import type { GitStarter } from "../../../src/tasks/controlled-patch-service.js";
 import { RegisteredWorkspaceTaskService } from "../../../src/tasks/registered-workspace-task-service.js";
 import { RegisteredWorkspaceRegistry } from "../../../src/workspaces/registered-workspace-registry.js";
+import { MemoryStateStore } from "../../../src/state/state-store.js";
 
 function git(root: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" });
@@ -68,6 +70,85 @@ index 0000000..3e75765
 @@ -0,0 +1 @@
 +added
 `;
+
+test("a completed proposal remains applicable after service restart", async () => {
+  const root = repository(); const store = new MemoryStateStore();
+  const registry = new RegisteredWorkspaceRegistry([{ id: "workspace", root, allow_write: true }]);
+  const firstTasks = new RegisteredWorkspaceTaskService(registry, () => ({ execute: async () => ({ kind: "completed", output: validPatch }) }), store);
+  const generated = await new ControlledPatchService(registry, firstTasks).generate({ workspace_id: "workspace", change_request: "change" });
+  await terminal(firstTasks, generated.taskId);
+  const recoveredTasks = new RegisteredWorkspaceTaskService(registry, () => { throw new Error("must not run"); }, store);
+  const applied = await new ControlledPatchService(registry, recoveredTasks).apply({ patch_task_id: generated.taskId, confirmation: "APPLY" });
+  assert.deepEqual(applied.changed_paths, ["note.txt"]);
+});
+
+test("only one concurrent apply can claim a proposal", async () => {
+  const root = repository();
+  const { controlled, tasks } = fixture(root, async () => ({ kind: "completed", output: validPatch }));
+  const generated = await controlled.generate({ workspace_id: "workspace", change_request: "change" });
+  await terminal(tasks, generated.taskId);
+
+  const first = controlled.apply({ patch_task_id: generated.taskId, confirmation: "APPLY" });
+  await expectCode(
+    () => controlled.apply({ patch_task_id: generated.taskId, confirmation: "APPLY" }),
+    "INVALID_STATE_TRANSITION"
+  );
+  const applied = await first;
+  assert.deepEqual(applied.changed_paths, ["note.txt"]);
+});
+
+test("an applying proposal recovers conservatively to proposed", () => {
+  const proposalId = "22222222-2222-4222-8222-222222222222" as Id;
+  const root = repository(); const store = new MemoryStateStore(); const now = new Date().toISOString();
+  store.saveProposal({ patchTaskId: proposalId, workspaceId: "workspace",
+    workspaceRoot: root, baseHead: git(root, "rev-parse", "HEAD").trim(), state: "applying", createdAt: now, updatedAt: now });
+  const registry = new RegisteredWorkspaceRegistry([{ id: "workspace", root, allow_write: true }]);
+  const tasks = new RegisteredWorkspaceTaskService(registry, () => { throw new Error("must not run"); }, store);
+  new ControlledPatchService(registry, tasks);
+  assert.equal(store.getProposal(proposalId)?.state, "proposed");
+});
+
+test("a recovered proposal refuses a registered symlink retargeted to another repository", async () => {
+  const originalRoot = repository();
+  const otherRoot = repository();
+  const aliasParent = mkdtempSync(join(tmpdir(), "engineering-bridge-patch-alias-"));
+  const alias = join(aliasParent, "workspace");
+  symlinkSync(originalRoot, alias);
+  const store = new MemoryStateStore();
+  const registry = new RegisteredWorkspaceRegistry([{ id: "workspace", root: alias, allow_write: true }]);
+  const firstTasks = new RegisteredWorkspaceTaskService(registry, () => ({ execute: async () => ({ kind: "completed", output: validPatch }) }), store);
+  const generated = await new ControlledPatchService(registry, firstTasks).generate({ workspace_id: "workspace", change_request: "change" });
+  await terminal(firstTasks, generated.taskId);
+
+  unlinkSync(alias);
+  symlinkSync(otherRoot, alias);
+  const recoveredTasks = new RegisteredWorkspaceTaskService(registry, () => { throw new Error("must not run"); }, store);
+  await expectCode(
+    () => new ControlledPatchService(registry, recoveredTasks).apply({ patch_task_id: generated.taskId, confirmation: "APPLY" }),
+    "WORKSPACE_PRECONDITION_FAILED"
+  );
+  assert.equal(readFileSync(join(originalRoot, "note.txt"), "utf8"), "before\n");
+  assert.equal(readFileSync(join(otherRoot, "note.txt"), "utf8"), "before\n");
+});
+
+test("a recovered proposal cannot apply after its workspace registration is remapped", async () => {
+  const originalRoot = repository();
+  const remappedRoot = repository();
+  const store = new MemoryStateStore();
+  const originalRegistry = new RegisteredWorkspaceRegistry([{ id: "workspace", root: originalRoot, allow_write: true }]);
+  const firstTasks = new RegisteredWorkspaceTaskService(originalRegistry, () => ({ execute: async () => ({ kind: "completed", output: validPatch }) }), store);
+  const generated = await new ControlledPatchService(originalRegistry, firstTasks).generate({ workspace_id: "workspace", change_request: "change" });
+  await terminal(firstTasks, generated.taskId);
+
+  const remappedRegistry = new RegisteredWorkspaceRegistry([{ id: "workspace", root: remappedRoot, allow_write: true }]);
+  const recoveredTasks = new RegisteredWorkspaceTaskService(remappedRegistry, () => { throw new Error("must not run"); }, store);
+  await expectCode(
+    () => new ControlledPatchService(remappedRegistry, recoveredTasks).apply({ patch_task_id: generated.taskId, confirmation: "APPLY" }),
+    "WORKSPACE_PRECONDITION_FAILED"
+  );
+  assert.equal(readFileSync(join(originalRoot, "note.txt"), "utf8"), "before\n");
+  assert.equal(readFileSync(join(remappedRoot, "note.txt"), "utf8"), "before\n");
+});
 
 test("generation records base metadata, binds the task, and keeps Codex instruction read-only", async () => {
   const root = repository();
