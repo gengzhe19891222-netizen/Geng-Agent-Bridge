@@ -23,15 +23,33 @@ export type ExecutorFactory = (workspaceRoot: string) => Executor;
 export type CompletedOutputTransform = (output: string) => string;
 export type RegisteredWorkspaceTaskState = "queued" | "running" | "completed" | "failed";
 export type ControlledTaskState = RegisteredWorkspaceTaskState | "waiting_for_supervisor_review";
+export type TaskSnapshotDetail = "compact" | "standard" | "debug";
+
+export interface TaskSnapshotOptions {
+  readonly detail?: TaskSnapshotDetail | undefined;
+  readonly since_revision?: string | undefined;
+}
+
+export interface ControlledTaskDebug {
+  readonly kind: PersistedTask["kind"];
+  readonly workspace_id: string;
+  readonly thread_id?: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly evidence_count: number;
+}
 
 export interface ControlledTaskView {
   readonly taskId: Id;
   readonly state: ControlledTaskState;
   readonly ready?: boolean | undefined;
+  readonly revision?: string | undefined;
+  readonly unchanged?: boolean | undefined;
   readonly output?: string | undefined;
   readonly review_output?: string | undefined;
   readonly evidence?: readonly ExecutorEvidence[] | undefined;
   readonly error?: SerializedError | undefined;
+  readonly debug?: ControlledTaskDebug | undefined;
 }
 
 export class RegisteredWorkspaceTaskService {
@@ -73,9 +91,10 @@ export class RegisteredWorkspaceTaskService {
     return { taskId: task.id };
   }
 
-  taskView(taskId: unknown): ControlledTaskView | undefined {
+  taskView(taskId: unknown, options?: TaskSnapshotOptions): ControlledTaskView | undefined {
     const task = this.get(taskId);
     if (task === undefined) return undefined;
+    if (options !== undefined) return snapshotTaskView(task, options);
     const base = {
       taskId: task.id,
       state: task.state,
@@ -153,7 +172,7 @@ export class RegisteredWorkspaceTaskService {
   }
 
   private save(task: PersistedTask): void {
-    this.stateStore.saveTask({ ...task, updatedAt: new Date().toISOString() });
+    this.stateStore.saveTask({ ...task, updatedAt: nextRevision(task.updatedAt) });
   }
 
   private async executeInteractive(taskId: Id): Promise<void> {
@@ -254,4 +273,50 @@ function canonicalPath(path: string): string {
   } catch {
     throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
   }
+}
+
+function snapshotTaskView(task: PersistedTask, options: TaskSnapshotOptions): ControlledTaskView {
+  const detail = options.detail ?? "standard";
+  const base = {
+    taskId: task.id,
+    state: task.state,
+    ready: task.state !== "queued" && task.state !== "running",
+    revision: task.updatedAt
+  };
+  if (options.since_revision === task.updatedAt) {
+    const unchanged = { ...base, unchanged: true };
+    return task.state === "failed"
+      ? { ...unchanged, error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) }
+      : unchanged;
+  }
+
+  const common = {
+    ...base,
+    ...(options.since_revision === undefined ? {} : { unchanged: false }),
+    ...(detail !== "compact" && task.kind === "interactive" ? { evidence: task.evidence } : {}),
+    ...(detail === "debug" ? { debug: taskDebug(task) } : {})
+  };
+  if (task.state === "queued" || task.state === "running") return common;
+  if (task.state === "waiting_for_supervisor_review") return { ...common, review_output: task.output ?? "" };
+  if (task.state === "completed") return { ...common, output: task.output ?? "" };
+  return { ...common, error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) };
+}
+
+function taskDebug(task: PersistedTask): ControlledTaskDebug {
+  return {
+    kind: task.kind,
+    workspace_id: task.workspaceId,
+    ...(task.threadId === undefined ? {} : { thread_id: task.threadId }),
+    created_at: task.createdAt,
+    updated_at: task.updatedAt,
+    evidence_count: task.evidence.length
+  };
+}
+
+function nextRevision(previous: string): string {
+  const candidate = new Date().toISOString();
+  const previousTime = Date.parse(previous);
+  const candidateTime = Date.parse(candidate);
+  if (!Number.isFinite(previousTime) || !Number.isFinite(candidateTime) || candidateTime > previousTime) return candidate;
+  return new Date(previousTime + 1).toISOString();
 }

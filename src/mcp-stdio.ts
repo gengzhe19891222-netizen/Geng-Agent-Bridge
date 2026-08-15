@@ -11,6 +11,7 @@ import { z } from "zod";
 import { CodexExecutor } from "./executors/codex-executor.js";
 import { serializeError } from "./core/errors.js";
 import { RegisteredWorkspaceTaskService } from "./tasks/registered-workspace-task-service.js";
+import type { ControlledTaskView } from "./tasks/registered-workspace-task-service.js";
 import { ControlledPatchService } from "./tasks/controlled-patch-service.js";
 import { RegisteredWorkspaceRegistry } from "./workspaces/registered-workspace-registry.js";
 import { SqliteStateStore } from "./state/state-store.js";
@@ -31,6 +32,21 @@ function unknownTask() {
   return {
     isError: true,
     ...jsonContent({ error: "UNKNOWN_TASK" })
+  };
+}
+
+function taskResultPayload(view: ControlledTaskView) {
+  return {
+    task_id: view.taskId,
+    state: view.state,
+    ready: view.ready,
+    ...(view.revision === undefined ? {} : { revision: view.revision }),
+    ...(view.unchanged === undefined ? {} : { unchanged: view.unchanged }),
+    ...(view.output === undefined ? {} : { output: view.output }),
+    ...(view.review_output === undefined ? {} : { review_output: view.review_output }),
+    ...(view.evidence === undefined ? {} : { evidence: view.evidence }),
+    ...(view.error === undefined ? {} : { error: view.error }),
+    ...(view.debug === undefined ? {} : { debug: view.debug })
   };
 }
 
@@ -67,15 +83,15 @@ async function main(): Promise<void> {
 
   server.registerTool("task_result", {
     description: "Retrieve the completed output or safe error for a task. This tool is read-only.",
-    inputSchema: { task_id: z.string() }
-  }, ({ task_id }) => {
-    const view = service.taskView(task_id);
+    inputSchema: {
+      task_id: z.string(),
+      since_revision: z.string().optional(),
+      detail: z.enum(["compact", "standard", "debug"]).optional()
+    }
+  }, ({ task_id, since_revision, detail }) => {
+    const view = service.taskView(task_id, { detail: detail ?? "standard", since_revision });
     if (view === undefined) return unknownTask();
-    return jsonContent({ task_id: view.taskId, state: view.state, ready: view.ready,
-      ...(view.output === undefined ? {} : { output: view.output }),
-      ...(view.review_output === undefined ? {} : { review_output: view.review_output }),
-      evidence: view.evidence,
-      ...(view.error === undefined ? {} : { error: view.error }) });
+    return jsonContent(taskResultPayload(view));
   });
 
   server.registerTool("control_task", {
