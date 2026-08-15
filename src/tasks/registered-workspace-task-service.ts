@@ -1,9 +1,13 @@
-import { isId, newId } from "../core/ids.js";
-import { serializeError } from "../core/errors.js";
-import type { Id } from "../core/ids.js";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { CoreError, serializeError } from "../core/errors.js";
 import type { SerializedError } from "../core/errors.js";
-import { CoreError } from "../core/errors.js";
+import { isId, newId } from "../core/ids.js";
+import type { Id } from "../core/ids.js";
 import type { Executor, ExecutorEvidence } from "../executors/executor.js";
+import { MemoryStateStore } from "../state/state-store.js";
+import type { PersistedTask, StateStore } from "../state/state-store.js";
 import { RegisteredWorkspaceRegistry } from "../workspaces/registered-workspace-registry.js";
 
 export interface RegisteredWorkspaceTaskRequest {
@@ -12,175 +16,307 @@ export interface RegisteredWorkspaceTaskRequest {
 }
 
 export type RegisteredWorkspaceTaskResult =
-  | {
-    readonly id: Id;
-    readonly state: "completed";
-    readonly output: string;
-  }
-  | {
-    readonly id: Id;
-    readonly state: "failed";
-    readonly error: SerializedError;
-  };
+  | { readonly id: Id; readonly state: "completed"; readonly output: string }
+  | { readonly id: Id; readonly state: "failed"; readonly error: SerializedError };
 
 export type ExecutorFactory = (workspaceRoot: string) => Executor;
 export type CompletedOutputTransform = (output: string) => string;
-
 export type RegisteredWorkspaceTaskState = "queued" | "running" | "completed" | "failed";
-
 export type ControlledTaskState = RegisteredWorkspaceTaskState | "waiting_for_supervisor_review";
+export type TaskSnapshotDetail = "compact" | "standard" | "debug";
+
+export interface TaskSnapshotOptions {
+  readonly detail?: TaskSnapshotDetail | undefined;
+  readonly since_revision?: string | undefined;
+}
+
+export interface ControlledTaskDebug {
+  readonly kind: PersistedTask["kind"];
+  readonly workspace_id: string;
+  readonly thread_id?: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly evidence_count: number;
+}
+
 export interface ControlledTaskView {
   readonly taskId: Id;
   readonly state: ControlledTaskState;
-  readonly ready?: boolean;
+  readonly ready?: boolean | undefined;
+  readonly revision?: string | undefined;
+  readonly unchanged?: boolean | undefined;
   readonly output?: string | undefined;
   readonly review_output?: string | undefined;
-  readonly evidence?: readonly ExecutorEvidence[];
+  readonly evidence?: readonly ExecutorEvidence[] | undefined;
   readonly error?: SerializedError | undefined;
+  readonly debug?: ControlledTaskDebug | undefined;
 }
 
-type TaskRecord =
-  | { state: "queued" | "running" }
-  | { state: "completed" | "failed"; result: RegisteredWorkspaceTaskResult };
-
 export class RegisteredWorkspaceTaskService {
-  private readonly tasks = new Map<Id, TaskRecord>();
+  readonly stateStore: StateStore;
+  private readonly executors = new Map<Id, Executor>();
 
   constructor(
     private readonly registry: RegisteredWorkspaceRegistry,
-    private readonly executorFactory: ExecutorFactory
-  ) {}
+    private readonly executorFactory: ExecutorFactory,
+    stateStore: StateStore = new MemoryStateStore()
+  ) {
+    this.stateStore = stateStore;
+    this.recoverInterruptedTasks();
+  }
 
-  runTask(
-    request: RegisteredWorkspaceTaskRequest,
-    completedOutputTransform?: CompletedOutputTransform
-  ): { taskId: Id } {
-    const taskId = newId();
-    this.tasks.set(taskId, { state: "queued" });
-    queueMicrotask(() => void this.run(taskId, request, completedOutputTransform));
-    return { taskId };
+  runTask(request: RegisteredWorkspaceTaskRequest, transform?: CompletedOutputTransform): { taskId: Id } {
+    const task = this.newTask("legacy", request);
+    queueMicrotask(() => void this.runLegacy(task.id, transform));
+    return { taskId: task.id };
   }
 
   status(taskId: unknown): { taskId: Id; state: RegisteredWorkspaceTaskState } | undefined {
-    if (!isId(taskId)) return undefined;
-    const task = this.tasks.get(taskId);
-    return task && { taskId, state: task.state };
+    const task = this.get(taskId);
+    if (task === undefined || task.kind !== "legacy" || task.state === "waiting_for_supervisor_review") return undefined;
+    return { taskId: task.id, state: task.state };
   }
 
   result(taskId: unknown): RegisteredWorkspaceTaskResult | undefined {
-    if (!isId(taskId)) return undefined;
-    const task = this.tasks.get(taskId);
-    return task?.state === "completed" || task?.state === "failed" ? task.result : undefined;
+    const task = this.get(taskId);
+    if (task === undefined || task.kind !== "legacy" || (task.state !== "completed" && task.state !== "failed")) return undefined;
+    return task.state === "completed"
+      ? { id: task.id, state: "completed", output: task.output ?? "" }
+      : { id: task.id, state: "failed", error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) };
   }
 
   startTask(request: RegisteredWorkspaceTaskRequest): { taskId: Id } {
-    const taskId = newId();
-    this.interactive.set(taskId, { state: "queued", request, evidence: [] });
-    queueMicrotask(() => void this.executeInteractive(taskId));
-    return { taskId };
+    const task = this.newTask("interactive", request);
+    queueMicrotask(() => void this.executeInteractive(task.id));
+    return { taskId: task.id };
   }
 
-  taskView(taskId: unknown): ControlledTaskView | undefined {
-    if (!isId(taskId)) return undefined;
-    const record = this.interactive.get(taskId);
-    if (!record) {
-      const legacy = this.tasks.get(taskId);
-      if (!legacy) return undefined;
-      if (!("result" in legacy)) {
-        return { taskId, state: legacy.state, ready: false };
-      }
-      return legacy.result.state === "completed"
-        ? { taskId, state: "completed", ready: true, output: legacy.result.output }
-        : { taskId, state: "failed", ready: true, error: legacy.result.error };
-    }
-    const base = { taskId, state: record.state, evidence: record.evidence };
-    if (record.state === "queued" || record.state === "running") return { ...base, ready: false };
-    if (record.state === "waiting_for_supervisor_review") return { ...base, ready: true, review_output: record.output };
-    if (record.state === "completed") return { ...base, ready: true, output: record.output };
-    return { ...base, ready: true, error: record.error };
+  taskView(taskId: unknown, options?: TaskSnapshotOptions): ControlledTaskView | undefined {
+    const task = this.get(taskId);
+    if (task === undefined) return undefined;
+    if (options !== undefined) return snapshotTaskView(task, options);
+    const base = {
+      taskId: task.id,
+      state: task.state,
+      ...(task.kind === "interactive" ? { evidence: task.evidence } : {})
+    };
+    if (task.state === "queued" || task.state === "running") return { ...base, ready: false };
+    if (task.state === "waiting_for_supervisor_review") return { ...base, ready: true, review_output: task.output ?? "" };
+    if (task.state === "completed") return { ...base, ready: true, output: task.output ?? "" };
+    return { ...base, ready: true, error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) };
   }
 
-  async controlTask(taskId: unknown, action: "continue" | "steer" | "interrupt" | "accept", instruction?: string): Promise<ControlledTaskView> {
-    if (!isId(taskId)) throw new CoreError("INVALID_STATE_TRANSITION");
-    const record = this.interactive.get(taskId);
-    if (!record) throw new CoreError("INVALID_STATE_TRANSITION");
+  async controlTask(
+    taskId: unknown,
+    action: "continue" | "steer" | "interrupt" | "accept",
+    instruction?: string
+  ): Promise<ControlledTaskView> {
+    const task = this.get(taskId);
+    if (task === undefined || task.kind !== "interactive") throw new CoreError("INVALID_STATE_TRANSITION");
+
     if (action === "accept") {
-      if (record.state !== "waiting_for_supervisor_review") throw new CoreError("INVALID_STATE_TRANSITION");
-      record.state = "completed";
+      if (task.state !== "waiting_for_supervisor_review") throw new CoreError("INVALID_STATE_TRANSITION");
+      this.save({ ...task, state: "completed" });
     } else if (action === "continue") {
-      if (record.state !== "waiting_for_supervisor_review" || !instruction?.trim()) throw new CoreError("INVALID_STATE_TRANSITION");
-      record.request = { ...record.request, instruction };
-      record.state = "queued";
-      queueMicrotask(() => void this.executeInteractive(taskId));
+      if (task.state !== "waiting_for_supervisor_review" || !instruction?.trim()) {
+        throw new CoreError("INVALID_STATE_TRANSITION");
+      }
+      await this.verifyPersistedWorkspace(task);
+      this.save({ ...task, instruction, state: "queued" });
+      queueMicrotask(() => void this.executeInteractive(task.id));
     } else if (action === "steer") {
-      if (record.state !== "running" || !instruction?.trim() || !record.executor?.steer) throw new CoreError("INVALID_STATE_TRANSITION");
-      await record.executor.steer(instruction);
+      const executor = this.executors.get(task.id);
+      if (task.state !== "running" || !instruction?.trim() || executor?.steer === undefined) {
+        throw new CoreError("INVALID_STATE_TRANSITION");
+      }
+      await executor.steer(instruction);
     } else {
-      if (record.state !== "running" || !record.executor?.interrupt) throw new CoreError("INVALID_STATE_TRANSITION");
-      await record.executor.interrupt();
+      const executor = this.executors.get(task.id);
+      if (task.state !== "running" || executor?.interrupt === undefined) throw new CoreError("INVALID_STATE_TRANSITION");
+      await executor.interrupt();
     }
-    return this.taskView(taskId)!;
+    return this.taskView(task.id)!;
   }
 
-  private readonly interactive = new Map<Id, {
-    state: ControlledTaskState; request: RegisteredWorkspaceTaskRequest; evidence: readonly ExecutorEvidence[];
-    executor?: Executor | undefined; threadId?: string | undefined; output?: string | undefined; error?: SerializedError | undefined;
-  }>();
+  private recoverInterruptedTasks(): void {
+    for (const task of this.stateStore.listTasks()) {
+      if (task.state === "queued" || task.state === "running") {
+        this.save({
+          ...task,
+          state: "failed",
+          output: undefined,
+          error: serializeError(new CoreError("BRIDGE_RESTARTED"))
+        });
+      }
+    }
+  }
+
+  private newTask(kind: PersistedTask["kind"], request: RegisteredWorkspaceTaskRequest): PersistedTask {
+    const now = new Date().toISOString();
+    const task: PersistedTask = {
+      id: newId(),
+      kind,
+      workspaceId: request.workspace_id,
+      instruction: request.instruction,
+      state: "queued",
+      evidence: [],
+      createdAt: now,
+      updatedAt: now
+    };
+    this.stateStore.saveTask(task);
+    return task;
+  }
+
+  private get(value: unknown): PersistedTask | undefined {
+    return isId(value) ? this.stateStore.getTask(value) : undefined;
+  }
+
+  private save(task: PersistedTask): void {
+    this.stateStore.saveTask({ ...task, updatedAt: nextRevision(task.updatedAt) });
+  }
 
   private async executeInteractive(taskId: Id): Promise<void> {
-    const record = this.interactive.get(taskId);
-    if (!record) return;
-    record.state = "running";
+    let task = this.stateStore.getTask(taskId);
+    if (task === undefined || task.kind !== "interactive") return;
+    this.save({ ...task, state: "running" });
+
     try {
-      const registration = this.registry.resolveExecution(record.request.workspace_id);
-      const executor = this.executorFactory(registration.root);
-      record.executor = executor;
-      const result = await executor.execute({ taskId, instruction: record.request.instruction,
-        sandbox: "read-only", threadId: record.threadId,
-        onEvidence: (items) => { record.evidence = items; } });
-      record.executor = undefined;
-      record.threadId = result.threadId ?? record.threadId;
-      record.evidence = result.evidence ?? record.evidence;
-      if (result.kind === "failed") { record.state = "failed"; record.error = result.error; }
-      else if (result.kind === "interrupted") {
-        record.state = "failed";
-        record.output = undefined;
-        record.error = serializeError(new CoreError("CODEX_EXECUTION_FAILED"));
-      } else { record.state = "waiting_for_supervisor_review"; record.output = result.output; }
+      const registration = this.registry.resolveExecution(task.workspaceId);
+      const canonicalRoot = canonicalPath(registration.root);
+      if (task.workspaceRoot !== undefined && task.workspaceRoot !== canonicalRoot) {
+        throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+      }
+      task = this.stateStore.getTask(taskId) ?? task;
+      this.save({ ...task, workspaceRoot: canonicalRoot });
+
+      const executor = this.executorFactory(canonicalRoot);
+      this.executors.set(taskId, executor);
+      const result = await executor.execute({
+        taskId,
+        instruction: task.instruction,
+        sandbox: "read-only",
+        threadId: task.threadId,
+        onEvidence: (evidence) => {
+          const current = this.stateStore.getTask(taskId);
+          if (current !== undefined) this.save({ ...current, evidence: evidence.slice(-50) });
+        }
+      });
+      this.executors.delete(taskId);
+      task = this.stateStore.getTask(taskId) ?? task;
+      const common = {
+        ...task,
+        threadId: result.threadId ?? task.threadId,
+        evidence: (result.evidence ?? task.evidence).slice(-50)
+      };
+      if (result.kind === "failed") {
+        this.save({ ...common, state: "failed", error: result.error, output: undefined });
+      } else if (result.kind === "interrupted") {
+        this.save({
+          ...common,
+          state: "failed",
+          output: undefined,
+          error: serializeError(new CoreError("CODEX_EXECUTION_FAILED"))
+        });
+      } else {
+        this.save({ ...common, state: "waiting_for_supervisor_review", output: result.output, error: undefined });
+      }
     } catch (error) {
-      record.executor = undefined; record.state = "failed"; record.error = serializeError(error);
+      this.executors.delete(taskId);
+      task = this.stateStore.getTask(taskId) ?? task;
+      this.save({ ...task, state: "failed", output: undefined, error: serializeError(error) });
     }
   }
 
-  private async run(
-    taskId: Id,
-    request: RegisteredWorkspaceTaskRequest,
-    completedOutputTransform?: CompletedOutputTransform
-  ): Promise<void> {
-    this.tasks.set(taskId, { state: "running" });
+  private async runLegacy(taskId: Id, transform?: CompletedOutputTransform): Promise<void> {
+    let task = this.stateStore.getTask(taskId);
+    if (task === undefined || task.kind !== "legacy") return;
+    this.save({ ...task, state: "running" });
+
     try {
-      const workspaceRoot = this.registry.resolve(request.workspace_id);
-      const executor = this.executorFactory(workspaceRoot);
-      const result = await executor.execute({ taskId, instruction: request.instruction });
-      const taskResult: RegisteredWorkspaceTaskResult = result.kind === "completed"
-        ? {
-          id: taskId,
-          state: "completed",
-          output: completedOutputTransform === undefined
-            ? result.output
-            : completedOutputTransform(result.output)
-        }
-        : result.kind === "failed"
-          ? { id: taskId, state: "failed", error: result.error }
-          : { id: taskId, state: "failed", error: serializeError(new CoreError("CODEX_EXECUTION_FAILED")) };
-      this.tasks.set(taskId, { state: taskResult.state, result: taskResult });
+      const root = this.registry.resolve(task.workspaceId);
+      const canonicalRoot = canonicalPath(root);
+      task = this.stateStore.getTask(taskId) ?? task;
+      if (task.workspaceRoot !== undefined && task.workspaceRoot !== canonicalRoot) {
+        throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+      }
+      this.save({ ...task, workspaceRoot: canonicalRoot });
+      const executor = this.executorFactory(canonicalRoot);
+      const result = await executor.execute({ taskId, instruction: task.instruction });
+      task = this.stateStore.getTask(taskId) ?? task;
+      if (result.kind === "completed") {
+        this.save({ ...task, state: "completed", output: transform === undefined ? result.output : transform(result.output), error: undefined });
+      } else {
+        this.save({
+          ...task,
+          state: "failed",
+          output: undefined,
+          error: result.kind === "failed" ? result.error : serializeError(new CoreError("CODEX_EXECUTION_FAILED"))
+        });
+      }
     } catch (error) {
-      const result: RegisteredWorkspaceTaskResult = {
-        id: taskId,
-        state: "failed",
-        error: serializeError(error)
-      };
-      this.tasks.set(taskId, { state: "failed", result });
+      task = this.stateStore.getTask(taskId) ?? task;
+      this.save({ ...task, state: "failed", output: undefined, error: serializeError(error) });
     }
   }
+
+  private async verifyPersistedWorkspace(task: PersistedTask): Promise<void> {
+    if (task.workspaceRoot === undefined) throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+    const registration = this.registry.resolveExecution(task.workspaceId);
+    const currentRoot = canonicalPath(registration.root);
+    if (currentRoot !== task.workspaceRoot) throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+  }
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(resolve(path));
+  } catch {
+    throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+  }
+}
+
+function snapshotTaskView(task: PersistedTask, options: TaskSnapshotOptions): ControlledTaskView {
+  const detail = options.detail ?? "standard";
+  const base = {
+    taskId: task.id,
+    state: task.state,
+    ready: task.state !== "queued" && task.state !== "running",
+    revision: task.updatedAt
+  };
+  if (options.since_revision === task.updatedAt) {
+    const unchanged = { ...base, unchanged: true };
+    return task.state === "failed"
+      ? { ...unchanged, error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) }
+      : unchanged;
+  }
+
+  const common = {
+    ...base,
+    ...(options.since_revision === undefined ? {} : { unchanged: false }),
+    ...(detail !== "compact" && task.kind === "interactive" ? { evidence: task.evidence } : {}),
+    ...(detail === "debug" ? { debug: taskDebug(task) } : {})
+  };
+  if (task.state === "queued" || task.state === "running") return common;
+  if (task.state === "waiting_for_supervisor_review") return { ...common, review_output: task.output ?? "" };
+  if (task.state === "completed") return { ...common, output: task.output ?? "" };
+  return { ...common, error: task.error ?? serializeError(new CoreError("INTERNAL_ERROR")) };
+}
+
+function taskDebug(task: PersistedTask): ControlledTaskDebug {
+  return {
+    kind: task.kind,
+    workspace_id: task.workspaceId,
+    ...(task.threadId === undefined ? {} : { thread_id: task.threadId }),
+    created_at: task.createdAt,
+    updated_at: task.updatedAt,
+    evidence_count: task.evidence.length
+  };
+}
+
+function nextRevision(previous: string): string {
+  const candidate = new Date().toISOString();
+  const previousTime = Date.parse(previous);
+  const candidateTime = Date.parse(candidate);
+  if (!Number.isFinite(previousTime) || !Number.isFinite(candidateTime) || candidateTime > previousTime) return candidate;
+  return new Date(previousTime + 1).toISOString();
 }

@@ -71,7 +71,7 @@ This repository used Bridge to generate its CI workflow, Bug Report template, an
 | Read-only analysis, code location, and review in a pre-registered workspace | Cannot create or register a workspace automatically | Simplify workspace creation and registration |
 | Generate a complete Git patch before any write | Does not automatically test, stage, commit, push, or create a Release | Adapt other CLI agents one at a time |
 | Apply only after exact `APPLY`, with base-HEAD and repository-state revalidation | No HTTP, UI, account system, caller authentication, or remote transport | Carefully explore multi-agent orchestration |
-| Modify tracked regular text files; add ordinary 100644 text files | No automatic timeout; no persistence across restarts | These items are directions, not supported features |
+| Modify tracked regular text files; add ordinary 100644 text files | No automatic timeout; restart recovery is limited to local SQLite task/proposal state | These items are directions, not supported features |
 | Five local MCP tools over STDIO | Not OS-level read isolation | — |
 
 ## Quick start
@@ -195,7 +195,7 @@ The process waits for MCP messages on standard input. It is not an interactive s
 - Bridge rejects delete, rename, copy, binary, mode-change, executable, symlink, submodule, unsafe-path, and other unsupported patches, including additions whose targets already exist.
 - Bridge never automatically tests, stages, commits, pushes, or creates a Release.
 - The Codex backend is `codex app-server --stdio`, with no shell, approval `never`, and network disabled. Ordinary/supervisor tasks and proposal generation remain read-only; only exact reviewed `APPLY` is a filesystem write path.
-- State is process-local, with no restart recovery or automatic timeout. Explicit `interrupt` exists only for running interactive tasks.
+- Task and proposal state persists in a local SQLite database for restart recovery: queued/running tasks recover as failed with a safe `BRIDGE_RESTARTED` error, review-ready and terminal task results remain queryable, and unapplied completed proposals remain available subject to the same Git checks. There is still no automatic timeout. Explicit `interrupt` exists only for running interactive tasks.
 - Alpha.4 project binding is not implemented; `workspace_id` remains required.
 - Read-only execution is not OS-level filesystem isolation. A same-user process may read other files the operating system permits.
 - A human must review the complete proposal; a requested filename is not a code-enforced semantic allowlist.
@@ -209,7 +209,7 @@ Read [Security design](docs/security.md), [Threat model](docs/threat-model.md), 
 - **Workspace or path error:** use absolute paths for the server script and `workspaces.json`, an absolute normalized workspace `root`, and an existing registered ID.
 - **Controlled write refused:** check `allow_write`, the Git top-level, existing HEAD, and clean tracked worktree and index with `git -C /absolute/path/to/my-project status --short`.
 - **Manual start appears stuck:** this is expected; Bridge is waiting for MCP messages over STDIO.
-- **A task never finishes:** there is no automatic timeout. A running interactive task can be explicitly interrupted through `control_task`; other tasks can only be polled, and restarting Bridge discards all in-memory state.
+- **A task never finishes:** there is no automatic timeout. A running interactive task can be explicitly interrupted through `control_task`; other tasks can only be polled. If Bridge restarts, queued/running tasks are recovered as failed with `BRIDGE_RESTARTED`; review-ready and terminal results remain queryable from local SQLite state.
 
 ## Project story
 

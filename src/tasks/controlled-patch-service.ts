@@ -5,6 +5,7 @@ import { isAbsolute, posix, resolve } from "node:path";
 
 import { CoreError } from "../core/errors.js";
 import type { Id } from "../core/ids.js";
+import type { PersistedProposal, PersistedTask, StateStore } from "../state/state-store.js";
 import { RegisteredWorkspaceRegistry } from "../workspaces/registered-workspace-registry.js";
 import { RegisteredWorkspaceTaskService } from "./registered-workspace-task-service.js";
 
@@ -14,12 +15,7 @@ export type GitStarter = (
   options: SpawnOptionsWithoutStdio
 ) => ChildProcessWithoutNullStreams;
 
-type Proposal = {
-  workspaceId: string;
-  workspaceRoot: string;
-  baseHead: string;
-  state: "proposed" | "applying" | "applied";
-};
+type Proposal = PersistedProposal;
 
 const PATCH_INSTRUCTION = (changeRequest: string): string => `You are preparing a proposed change for human review. The workspace is read-only.
 Return only a unified textual Git diff for the requested change, beginning with "diff --git". Do not use Markdown fences or commentary. Do not include binary patches, deletions, renames or copies, mode changes, symlinks, or submodules. Modify existing tracked regular text files, or add ordinary text files using new file mode 100644.
@@ -28,26 +24,39 @@ Change request:
 ${changeRequest}`;
 
 export class ControlledPatchService {
-  private readonly proposals = new Map<Id, Proposal>();
+  private readonly store: StateStore;
 
   constructor(
     private readonly registry: RegisteredWorkspaceRegistry,
     private readonly tasks: RegisteredWorkspaceTaskService,
-    private readonly startProcess: GitStarter = spawn
-  ) {}
+    private readonly startProcess: GitStarter = spawn,
+    store: StateStore = tasks.stateStore
+  ) {
+    this.store = store;
+    for (const proposal of store.listProposals()) {
+      if (proposal.state === "applying") {
+        store.transitionProposal(proposal.patchTaskId, "applying", "proposed", new Date().toISOString());
+      }
+    }
+  }
 
   async generate(request: { workspace_id: string; change_request: string }): Promise<{ taskId: Id; baseHead: string }> {
-    const workspaceRoot = this.registry.resolveWritable(request.workspace_id);
+    const configuredRoot = this.registry.resolveWritable(request.workspace_id);
+    const workspaceRoot = await canonicalPath(configuredRoot);
     const baseHead = await this.verifyWorkspace(workspaceRoot);
     const { taskId } = this.tasks.runTask({
       workspace_id: request.workspace_id,
       instruction: PATCH_INSTRUCTION(request.change_request)
     }, normalizeTrailingLf);
-    this.proposals.set(taskId, {
+    const now = new Date().toISOString();
+    this.store.saveProposal({
+      patchTaskId: taskId,
       workspaceId: request.workspace_id,
       workspaceRoot,
       baseHead,
-      state: "proposed"
+      state: "proposed",
+      createdAt: now,
+      updatedAt: now
     });
     return { taskId, baseHead };
   }
@@ -58,20 +67,25 @@ export class ControlledPatchService {
     changed_paths: string[];
   }> {
     if (request.confirmation !== "APPLY") throw new CoreError("INVALID_STATE_TRANSITION");
-    const proposal = this.proposals.get(request.patch_task_id as Id);
-    if (proposal === undefined || proposal.state !== "proposed") {
-      throw new CoreError("INVALID_STATE_TRANSITION");
-    }
-    const result = this.tasks.result(request.patch_task_id);
-    if (result === undefined || result.state !== "completed") {
+    const patchTaskId = request.patch_task_id as Id;
+    const proposal = this.store.getProposal(patchTaskId);
+    const task = this.store.getTask(patchTaskId);
+    if (proposal === undefined || proposal.state !== "proposed" ||
+        task === undefined || task.kind !== "legacy" || task.state !== "completed" || task.output === undefined ||
+        task.workspaceId !== proposal.workspaceId || task.workspaceRoot !== proposal.workspaceRoot) {
       throw new CoreError("INVALID_STATE_TRANSITION");
     }
 
-    proposal.state = "applying";
+    if (!this.store.transitionProposal(patchTaskId, "proposed", "applying", new Date().toISOString())) {
+      throw new CoreError("INVALID_STATE_TRANSITION");
+    }
+
     try {
+      await this.verifyProposalWorkspace(proposal, task);
       const currentHead = await this.verifyWorkspace(proposal.workspaceRoot);
       if (currentHead !== proposal.baseHead) throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
-      const targets = parsePatch(result.output);
+      const patch = task.output!;
+      const targets = parsePatch(patch);
       for (const target of targets) {
         const entry = await this.git(proposal.workspaceRoot, ["ls-tree", proposal.baseHead, "--", target.path]);
         if (target.kind === "modified") {
@@ -82,13 +96,31 @@ export class ControlledPatchService {
         const indexEntry = await this.git(proposal.workspaceRoot, ["ls-files", "--stage", "--", target.path]);
         if (indexEntry.length !== 0 || await pathExists(resolve(proposal.workspaceRoot, target.path))) failPatch();
       }
-      await this.git(proposal.workspaceRoot, ["apply", "--check"], result.output);
-      await this.git(proposal.workspaceRoot, ["apply"], result.output);
-      proposal.state = "applied";
-      return { patch_task_id: request.patch_task_id as Id, applied: true, changed_paths: targets.map(({ path }) => path) };
+      await this.git(proposal.workspaceRoot, ["apply", "--check"], patch);
+      await this.git(proposal.workspaceRoot, ["apply"], patch);
+      if (!this.store.transitionProposal(patchTaskId, "applying", "applied", new Date().toISOString())) {
+        throw new CoreError("INTERNAL_ERROR");
+      }
+      return { patch_task_id: patchTaskId, applied: true, changed_paths: targets.map(({ path }) => path) };
     } catch (error) {
-      proposal.state = "proposed";
+      this.store.transitionProposal(patchTaskId, "applying", "proposed", new Date().toISOString());
       throw error;
+    }
+  }
+
+  private async verifyProposalWorkspace(proposal: Proposal, task: PersistedTask): Promise<void> {
+    const configuredRoot = this.registry.resolveWritable(proposal.workspaceId);
+    try {
+      const [configured, persisted] = await Promise.all([
+        canonicalPath(configuredRoot),
+        canonicalPath(proposal.workspaceRoot)
+      ]);
+      if (configured !== persisted || task.workspaceRoot !== persisted) {
+        throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
+      }
+    } catch (error) {
+      if (error instanceof CoreError) throw error;
+      throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
     }
   }
 
@@ -132,6 +164,14 @@ export class ControlledPatchService {
       child.stdin.on("error", () => reject(new CoreError("WORKSPACE_PRECONDITION_FAILED")));
       child.stdin.end(input);
     });
+  }
+}
+
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(resolve(path));
+  } catch {
+    throw new CoreError("WORKSPACE_PRECONDITION_FAILED");
   }
 }
 

@@ -1,5 +1,7 @@
 # Engineering Bridge
 
+> **Geng fork / V0.1 durable state:** 基于上游 `wudy29/engineering-bridge` `v1.0.0-rc.1`，增加本地 SQLite 持久化与安全的重启恢复。当前仍是本地 STDIO MCP；没有 HTTP、远程 ChatGPT 直连或 GPT 对话互联。
+
 **打通 Chat 与本地 Codex：不再搬提示词，Chat 直接调度、监督并验收 Codex。**
 
 [![Pre-release v1.0.0-rc.1](https://img.shields.io/badge/pre--release-v1.0.0--rc.1-blue)](https://github.com/wudy29/engineering-bridge/releases/tag/v1.0.0-rc.1)
@@ -23,7 +25,7 @@ flowchart LR
     E -->|精确 APPLY| F[重新校验并受控写入]
 ```
 
-以上全部是本机进程通过 MCP/STDIO 建立的连接。Engineering Bridge 不存在 HTTP 端点或云服务。
+以上全部是本机进程通过 MCP/STDIO 建立的连接。本 fork 仅额外保存本地 SQLite 状态；Engineering Bridge 不存在 HTTP 端点或云服务。
 
 ## 它是什么？
 
@@ -71,7 +73,7 @@ Engineering Bridge 是一个在你电脑上运行的小型“工程桥梁”。�
 | 在预登记工作区中进行只读分析、代码定位和审阅 | 不能自动创建或登记工作区 | 简化工作区创建和登记 |
 | 写入前生成完整 Git 补丁 | 不自动测试、stage、commit、push 或创建 Release | 逐个适配其他 CLI agent |
 | 仅在精确 `APPLY` 后应用，并重新校验 base HEAD 与仓库状态 | 没有 HTTP、UI、账号系统、调用方认证或远程传输 | 谨慎探索多 agent 编排 |
-| 修改已跟踪普通文本文件；新增普通 100644 文本文件 | 没有自动超时；不跨重启持久化 | 以上只是方向，不是已支持功能 |
+| 修改已跟踪普通文本文件；新增普通 100644 文本文件 | 没有自动超时；持久化只保存本地任务/提案状态，不是远程服务 | 以上只是方向，不是已支持功能 |
 | 通过 STDIO 提供五个本地 MCP 工具 | 不是 OS 级读取隔离 | — |
 
 ## Quick Start
@@ -85,8 +87,8 @@ Engineering Bridge 是一个在你电脑上运行的小型“工程桥梁”。�
 ### 2. Clone、安装与构建
 
 ```sh
-git clone https://github.com/wudy29/engineering-bridge.git
-cd engineering-bridge
+git clone https://github.com/gengzhe19891222-netizen/Geng-Agent-Bridge.git
+cd geng-engineering-bridge
 npm install
 npm run build
 ```
@@ -181,11 +183,13 @@ git -C /absolute/path/to/my-project status --short
 
 ```sh
 node dist/src/mcp-stdio.js /absolute/path/to/workspaces.json
+# 可选：指定本地状态数据库
+node dist/src/mcp-stdio.js /absolute/path/to/workspaces.json --state-db /absolute/path/to/state.sqlite3
 # 或
 npm run mcp:stdio -- /absolute/path/to/workspaces.json
 ```
 
-该进程会等待标准输入中的 MCP 消息。它不是交互式 shell，也不会自行连接聊天客户端。
+该进程会等待标准输入中的 MCP 消息。它不是交互式 shell，也不会自行连接聊天客户端。同一个文件型状态数据库同一时间只允许一个 Bridge 进程持有；如需同时启动不同实例，请为它们指定不同的 `--state-db`。
 
 ## 安全边界
 
@@ -195,7 +199,7 @@ npm run mcp:stdio -- /absolute/path/to/workspaces.json
 - Bridge 拒绝 delete、rename、copy、binary、mode change、executable、symlink、submodule、危险路径等不支持的补丁，也拒绝目标已存在的新增。
 - Bridge 不会自动测试、stage、commit、push 或创建 Release。
 - Codex 后端是 `codex app-server --stdio`，不经过 shell，approval 为 `never`，网络禁用；普通/监督任务和提案生成均保持只读，只有经审阅后精确确认 `APPLY` 的应用步骤会写文件。
-- 状态仅存在于当前进程，没有重启恢复或自动超时。显式 `interrupt` 只适用于正在运行的交互任务。
+- 本 fork 将任务与补丁提案状态保存到本地 SQLite（默认 `~/.geng-engineering-bridge/state.sqlite3`）；Executor 和进程句柄不会持久化。重启时 queued/running 会安全失败；等待审阅任务只有在 `workspace_id` 仍解析到原来的 canonical real path 时才能继续；若持久化了 thread ID 就复用原 Codex thread，从而避免注册路径或符号链接被改指后把旧上下文带到另一个仓库。没有自动超时。
 - Alpha.4 的项目绑定尚未实现；仍必须提供 `workspace_id`。
 - 只读执行不是 OS 级文件读取隔离；同一系统用户的进程仍可读取操作系统允许的其他文件。
 - 人必须审阅完整提案；请求中提到的文件名不会成为代码强制的语义 allowlist。
@@ -209,7 +213,7 @@ npm run mcp:stdio -- /absolute/path/to/workspaces.json
 - **工作区或路径报错：** 服务脚本与 `workspaces.json` 都应使用绝对路径，工作区 `root` 应是绝对、规范化路径，并使用已登记的 ID。
 - **受控写入被拒绝：** 检查 `allow_write`、Git 顶层、已有 HEAD 与干净的 tracked 工作树和 index；可运行 `git -C /absolute/path/to/my-project status --short`。
 - **手动启动后看似卡住：** 这是正常现象；Bridge 正在通过 STDIO 等待 MCP 消息。
-- **任务一直不结束：** 没有自动超时；正在运行的交互任务可通过 `control_task` 显式 `interrupt`。其他任务只能继续轮询，重启 Bridge 会丢弃全部内存状态。
+- **任务一直不结束：** 没有自动超时；正在运行的交互任务可通过 `control_task` 显式 `interrupt`。重启后原 queued/running 任务会返回固定 `BRIDGE_RESTARTED` 安全错误。
 
 ## 项目故事
 

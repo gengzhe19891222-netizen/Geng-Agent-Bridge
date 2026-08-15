@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import type { SerializedError } from "../../../src/core/errors.js";
 import type { Executor, ExecutorRequest, ExecutorResult } from "../../../src/executors/executor.js";
+import { CoreError } from "../../../src/core/errors.js";
+import type { Id } from "../../../src/core/ids.js";
 import { RegisteredWorkspaceTaskService } from "../../../src/tasks/registered-workspace-task-service.js";
 import { RegisteredWorkspaceRegistry } from "../../../src/workspaces/registered-workspace-registry.js";
+import { MemoryStateStore } from "../../../src/state/state-store.js";
+import type { PersistedTask } from "../../../src/state/state-store.js";
 
-const ROOT = "/registered/root";
+const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "engineering-bridge-task-")));
 
 function registry(): RegisteredWorkspaceRegistry {
   return new RegisteredWorkspaceRegistry([{ id: "known", root: ROOT }]);
@@ -220,4 +227,85 @@ test("only exposes supported states", async () => {
   states.add(service.status(taskId)!.state);
 
   for (const state of states) assert.ok(["queued", "running", "completed", "failed"].includes(state));
+});
+
+function persisted(overrides: Partial<PersistedTask>): PersistedTask {
+  return { id: "11111111-1111-4111-8111-111111111111" as Id, kind: "interactive", workspaceId: "known", workspaceRoot: ROOT,
+    instruction: "inspect", state: "running", evidence: [], createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z", ...overrides };
+}
+
+test("restart deterministically fails recovered queued and running tasks", () => {
+  for (const state of ["queued", "running"] as const) {
+    const store = new MemoryStateStore(); store.saveTask(persisted({ state }));
+    const service = new RegisteredWorkspaceTaskService(registry(), () => { throw new Error("must not run"); }, store);
+    assert.deepEqual(service.taskView("11111111-1111-4111-8111-111111111111")?.error, {
+      code: "BRIDGE_RESTARTED", message: "The task was interrupted by a bridge restart."
+    });
+    assert.equal(service.taskView("11111111-1111-4111-8111-111111111111")?.state, "failed");
+  }
+});
+
+test("continue preserves upstream behavior when an executor returned no thread id", async () => {
+  const store = new MemoryStateStore();
+  store.saveTask(persisted({ state: "waiting_for_supervisor_review", threadId: undefined, output: "review" }));
+  const calls: ExecutorRequest[] = [];
+  const service = new RegisteredWorkspaceTaskService(registry(), () => ({ execute: async (request) => {
+    calls.push(request);
+    return { kind: "completed", output: "revised" };
+  } }), store);
+  await service.controlTask("11111111-1111-4111-8111-111111111111", "continue", "revise");
+  while (["queued", "running"].includes(service.taskView("11111111-1111-4111-8111-111111111111")?.state ?? "")) {
+    await new Promise<void>((done) => setImmediate(done));
+  }
+  assert.equal(calls[0]?.threadId, undefined);
+  assert.equal(service.taskView("11111111-1111-4111-8111-111111111111")?.state, "waiting_for_supervisor_review");
+});
+
+test("recovered review can be accepted or continued on its persisted thread", async () => {
+  const store = new MemoryStateStore();
+  store.saveTask(persisted({ state: "waiting_for_supervisor_review", threadId: "thread-1", output: "review" }));
+  const calls: ExecutorRequest[] = [];
+  const service = new RegisteredWorkspaceTaskService(registry(), () => ({ execute: async (request) => {
+    calls.push(request); return { kind: "completed", output: "revised", threadId: "thread-1" };
+  } }), store);
+  await service.controlTask("11111111-1111-4111-8111-111111111111", "continue", "revise");
+  while (["queued", "running"].includes(service.taskView("11111111-1111-4111-8111-111111111111")?.state ?? "")) await new Promise<void>((done) => setImmediate(done));
+  assert.equal(calls[0]?.threadId, "thread-1");
+  assert.equal(calls[0]?.sandbox, "read-only");
+  await service.controlTask("11111111-1111-4111-8111-111111111111", "accept");
+  assert.equal(service.taskView("11111111-1111-4111-8111-111111111111")?.output, "revised");
+});
+
+
+test("recovered review refuses to resume if the workspace id was remapped", async () => {
+  const store = new MemoryStateStore();
+  store.saveTask(persisted({ state: "waiting_for_supervisor_review", threadId: "thread-1", output: "review" }));
+  const differentRoot = realpathSync(mkdtempSync(join(tmpdir(), "engineering-bridge-remap-")));
+  const remapped = new RegisteredWorkspaceRegistry([{ id: "known", root: differentRoot }]);
+  const service = new RegisteredWorkspaceTaskService(remapped, () => ({ execute: async () => ({ kind: "completed", output: "unexpected" }) }), store);
+  await assert.rejects(
+    () => service.controlTask("11111111-1111-4111-8111-111111111111", "continue", "revise"),
+    (error: unknown) => error instanceof CoreError && error.code === "WORKSPACE_PRECONDITION_FAILED"
+  );
+  assert.equal(service.taskView("11111111-1111-4111-8111-111111111111")?.state, "waiting_for_supervisor_review");
+});
+
+
+test("recovered review refuses a registered symlink retargeted to another workspace", async () => {
+  const originalRoot = realpathSync(mkdtempSync(join(tmpdir(), "engineering-bridge-original-")));
+  const otherRoot = realpathSync(mkdtempSync(join(tmpdir(), "engineering-bridge-other-")));
+  const aliasParent = mkdtempSync(join(tmpdir(), "engineering-bridge-alias-"));
+  const alias = join(aliasParent, "workspace");
+  symlinkSync(originalRoot, alias);
+  const store = new MemoryStateStore();
+  store.saveTask(persisted({ workspaceRoot: originalRoot, state: "waiting_for_supervisor_review", threadId: "thread-1", output: "review" }));
+  rmSync(alias);
+  symlinkSync(otherRoot, alias);
+  const aliasedRegistry = new RegisteredWorkspaceRegistry([{ id: "known", root: alias }]);
+  const service = new RegisteredWorkspaceTaskService(aliasedRegistry, () => ({ execute: async () => ({ kind: "completed", output: "unexpected" }) }), store);
+  await assert.rejects(
+    () => service.controlTask("11111111-1111-4111-8111-111111111111", "continue", "revise"),
+    (error: unknown) => error instanceof CoreError && error.code === "WORKSPACE_PRECONDITION_FAILED"
+  );
 });

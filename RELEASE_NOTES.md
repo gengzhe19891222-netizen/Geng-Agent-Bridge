@@ -1,12 +1,20 @@
 # Release notes
 
+## Geng durable-state increment (unreleased fork work)
+
+Built on upstream `1.0.0-rc.1`, this adds local SQLite task and proposal persistence without changing the five-tool surface, read-only Codex execution, exact `APPLY`, or patch safety checks. Restarted queued/running tasks safely fail with `BRIDGE_RESTARTED`; waiting reviews preserve thread continuity only while their workspace remains bound to the original canonical real root; terminal results remain queryable; unapplied completed proposals remain applicable when all Git checks pass; and `applying` recovers to `proposed`.
+
+The default DB is `~/.geng-engineering-bridge/state.sqlite3`; `--state-db` selects an explicit path. File-backed state is single-process leased, proposal state transitions use compare-and-set, and recovered proposals remain bound to both their generating task and current registered workspace. No HTTP, remote transport, authentication, UI, shell runner, network access, or remote ChatGPT connectivity is added. This is fork work, not an upstream release.
+
+Phase 1 Supervisor Snapshot adds incremental `task_result` reads on the same persisted task state. Responses include an opaque per-task `revision`; callers may pass `since_revision` to receive a minimal `unchanged:true` payload when nothing changed; and `detail=compact|standard|debug` controls returned context size. The default remains `standard` for backward compatibility, failed unchanged snapshots still include safe error details, and no DB migration or permission boundary change is introduced.
+
 ## 1.0.0 candidate
 
 This V1 candidate exposes five STDIO MCP tools: `run_task`, `task_result`, `control_task`, `generate_controlled_patch`, and `apply_controlled_patch`. Ordinary `run_task` execution is always read-only. Successful interactive turns enter `waiting_for_supervisor_review`; `task_result` exposes state/readiness, bounded evidence, and `review_output` before acceptance, then final `output` or `error` after finalization. `control_task` is restricted to interactive `run_task` task IDs and state-checks `continue`, `steer`, `interrupt`, and `accept`. Continue preserves native Codex thread continuity; interrupt is available only while an interactive task is running and finalizes it as failed.
 
 Controlled patch generation remains on the legacy proposal-task path. Poll its returned patch task ID through `task_result` until `state=completed`, when the unified diff is returned as `output`. Proposal tasks do not enter `waiting_for_supervisor_review`, do not expose `review_output`, and cannot be accepted through `control_task`. Human review occurs outside task state; an acceptable completed diff is passed directly to `apply_controlled_patch` with that `patch_task_id` and exact `APPLY`.
 
-The Codex backend uses `codex app-server --stdio` without a shell, with approval `never` and network disabled. Ordinary/supervisor tasks and proposal generation stay read-only; exact reviewed `APPLY` is the filesystem write path. Bridge does not automatically test, stage, commit, or push. State is process-local with no restart recovery or automatic timeout; explicit interruption exists only for running interactive tasks. Alpha.4 project binding is not implemented, so `workspace_id` remains required.
+The Codex backend uses `codex app-server --stdio` without a shell, with approval `never` and network disabled. Ordinary/supervisor tasks and proposal generation stay read-only; exact reviewed `APPLY` is the filesystem write path. Bridge does not automatically test, stage, commit, or push. In the upstream rc.1 baseline, state was process-local with no restart recovery; this fork's durable-state increment above replaces that baseline limitation with local SQLite recovery. There is still no automatic timeout, and explicit interruption exists only for running interactive tasks. Alpha.4 project binding is not implemented, so `workspace_id` remains required.
 
 This is an Alpha V1 / 1.0.0 candidate description only. It does not assert that a `v1.0.0` tag, GitHub Release, or npm publication exists.
 

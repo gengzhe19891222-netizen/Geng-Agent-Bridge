@@ -4,6 +4,7 @@ export const ERROR_CODES = [
   "UNKNOWN_WORKSPACE",
   "WORKSPACE_BOUNDARY_VIOLATION",
   "WORKSPACE_PRECONDITION_FAILED",
+  "BRIDGE_RESTARTED",
   "CODEX_UNAVAILABLE",
   "CODEX_PROTOCOL_ERROR",
   "CODEX_EXECUTION_FAILED"
@@ -22,6 +23,7 @@ const ERROR_MESSAGES: Readonly<Record<ErrorCode, string>> = {
   UNKNOWN_WORKSPACE: "The requested workspace is not registered.",
   WORKSPACE_BOUNDARY_VIOLATION: "The workspace boundary could not be verified.",
   WORKSPACE_PRECONDITION_FAILED: "The workspace preconditions were not met.",
+  BRIDGE_RESTARTED: "The task was interrupted by a bridge restart.",
   CODEX_UNAVAILABLE: "Codex is unavailable.",
   CODEX_PROTOCOL_ERROR: "Codex returned an invalid response.",
   CODEX_EXECUTION_FAILED: "Codex execution failed."
