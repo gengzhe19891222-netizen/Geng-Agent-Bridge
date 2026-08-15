@@ -12,6 +12,7 @@ import { RegisteredWorkspaceTaskService } from "../../src/tasks/registered-works
 import { RegisteredWorkspaceRegistry } from "../../src/workspaces/registered-workspace-registry.js";
 
 const TASK_ID = "33333333-3333-4333-8333-333333333333" as Id;
+const LEGACY_TASK_ID = "44444444-4444-4444-8444-444444444444" as Id;
 const T1 = "2026-08-15T00:00:00.000Z";
 const T2 = "2026-08-15T00:00:01.000Z";
 
@@ -307,6 +308,100 @@ test("MCP task_result default remains standard and adds revision", async () => {
     assert.equal(Array.isArray(payload.evidence), true);
     assert.equal(payload.revision, T1);
     assert.equal("unchanged" in payload, false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("MCP task_result preserves legacy proposal output in the default payload", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-mcp-legacy-proposal-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "bridge-mcp-legacy-workspace-")));
+  const configPath = join(dir, "workspaces.json");
+  const dbPath = join(dir, "state.sqlite3");
+  const patch = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n";
+  writeFileSync(configPath, `${JSON.stringify([{ id: "known", root: workspace }])}\n`);
+
+  const store = new SqliteStateStore(dbPath);
+  store.saveTask({
+    id: LEGACY_TASK_ID,
+    kind: "legacy",
+    workspaceId: "known",
+    workspaceRoot: workspace,
+    instruction: "prepare a patch",
+    state: "completed",
+    output: patch,
+    evidence: [],
+    createdAt: T1,
+    updatedAt: T1
+  });
+  store.saveProposal({
+    patchTaskId: LEGACY_TASK_ID,
+    workspaceId: "known",
+    workspaceRoot: workspace,
+    baseHead: "0123456789abcdef0123456789abcdef01234567",
+    state: "proposed",
+    createdAt: T1,
+    updatedAt: T1
+  });
+  store.close();
+
+  const client = await startMcp(configPath, dbPath);
+  try {
+    const response = await client.callTool("task_result", { task_id: LEGACY_TASK_ID });
+    const payload = toolPayload(response);
+    assert.equal(payload.task_id, LEGACY_TASK_ID);
+    assert.equal(payload.state, "completed");
+    assert.equal(payload.ready, true);
+    assert.equal(payload.output, patch);
+    assert.equal(payload.revision, T1);
+    assert.equal("review_output" in payload, false);
+    assert.equal("evidence" in payload, false);
+    assert.equal("unchanged" in payload, false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("MCP task_result keeps a safe legacy restart error in compact unchanged payloads", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-mcp-legacy-restart-"));
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "bridge-mcp-legacy-restart-workspace-")));
+  const configPath = join(dir, "workspaces.json");
+  const dbPath = join(dir, "state.sqlite3");
+  const error = { code: "BRIDGE_RESTARTED", message: "The task was interrupted by a bridge restart." } as const;
+  writeFileSync(configPath, `${JSON.stringify([{ id: "known", root: workspace }])}\n`);
+
+  const store = new SqliteStateStore(dbPath);
+  store.saveTask({
+    id: LEGACY_TASK_ID,
+    kind: "legacy",
+    workspaceId: "known",
+    workspaceRoot: workspace,
+    instruction: "prepare a patch",
+    state: "failed",
+    error,
+    evidence: [],
+    createdAt: T1,
+    updatedAt: T1
+  });
+  store.close();
+
+  const client = await startMcp(configPath, dbPath);
+  try {
+    const response = await client.callTool("task_result", {
+      task_id: LEGACY_TASK_ID,
+      detail: "compact",
+      since_revision: T1
+    });
+    const payload = toolPayload(response);
+    assert.deepEqual(
+      Object.keys(payload).sort(),
+      ["error", "ready", "revision", "state", "task_id", "unchanged"].sort()
+    );
+    assert.equal(payload.state, "failed");
+    assert.equal(payload.ready, true);
+    assert.equal(payload.revision, T1);
+    assert.equal(payload.unchanged, true);
+    assert.deepEqual(payload.error, error);
   } finally {
     await client.close();
   }

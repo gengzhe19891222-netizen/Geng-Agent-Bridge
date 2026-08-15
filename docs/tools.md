@@ -10,9 +10,46 @@ Starts a supervised Codex task and returns `task_id`. `run_task` is always read-
 
 ## `task_result`
 
-Input: `task_id`.
+Inputs: `task_id`, optional `since_revision`, and optional `detail`.
 
-Returns the task state, readiness, and current bounded `evidence`. Queued and running tasks have `ready: false`. A successful turn has state `waiting_for_supervisor_review`, `ready: true`, and `review_output`. After acceptance, state is `completed` and the reviewed text is returned as `output`. Failures return a safe `{code,message}` error. An unknown task ID returns `UNKNOWN_TASK`.
+`detail` may be `compact`, `standard`, or `debug`. When omitted, `detail` defaults to `standard` so existing clients that call `task_result({ task_id })` keep receiving the normal state/readiness/output-or-error shape. All successful responses include `task_id`, `state`, `ready`, and `revision`.
+
+`revision` is an opaque per-task snapshot token derived from the persisted task update marker. Clients may compare it for equality with a later `task_result` call for the same task, but must not treat it as a business timestamp, a global sequence number, or an ordering token across different tasks.
+
+If `since_revision` equals the task's current `revision`, Bridge returns an unchanged snapshot with `unchanged:true` and a minimal payload:
+
+```json
+{
+  "task_id": "33333333-3333-4333-8333-333333333333",
+  "state": "completed",
+  "ready": true,
+  "revision": "2026-08-15T00:00:00.000Z",
+  "unchanged": true
+}
+```
+
+For failed tasks, an unchanged snapshot still includes the safe serialized `error` so a supervisor does not miss a terminal failure:
+
+```json
+{
+  "task_id": "33333333-3333-4333-8333-333333333333",
+  "state": "failed",
+  "ready": true,
+  "revision": "2026-08-15T00:00:00.000Z",
+  "unchanged": true,
+  "error": { "code": "BRIDGE_RESTARTED", "message": "The task was interrupted by a bridge restart." }
+}
+```
+
+If `since_revision` is absent, `unchanged` is omitted. If `since_revision` is present and differs from the current `revision`, Bridge returns the current snapshot with `unchanged:false`.
+
+For full snapshots, `compact` returns the supervisor-critical fields only: state/readiness/revision, `review_output` for `waiting_for_supervisor_review`, `output` for `completed`, and safe `error` for `failed`. It omits bounded evidence and debug metadata.
+
+For full snapshots, `standard` is the default compatibility level. It returns the core task state, readiness, and `revision`; interactive tasks include bounded `evidence`; successful review turns include `review_output`; completed legacy/proposal tasks and accepted interactive tasks include `output`; failures include a safe `{code,message}` `error`.
+
+For full snapshots, `debug` returns the standard snapshot plus a `debug` object with bounded metadata such as task kind, workspace ID, persisted thread ID when present, created/updated markers, and evidence count. It does not expose raw Codex stderr or partial failed output.
+
+An unknown task ID returns `UNKNOWN_TASK`.
 
 ## `control_task`
 
